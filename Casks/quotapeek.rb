@@ -37,6 +37,8 @@ cask "quotapeek" do
     %w[
       claude-statusline-hook.py
       antigravity-statusline-hook.py
+      antigravity-stop-hook.py
+      antigravity-hooks.py
       quotapeek_hook.py
       run-with-log-rotation.sh
       uninstall.sh
@@ -139,6 +141,8 @@ cask "quotapeek" do
       ag_settings = "#{Dir.home}/.gemini/antigravity-cli/settings.json"
       ag_hook = "\"#{python3}\" \"#{bin_dir}/antigravity-statusline-hook.py\""
       system_command python3, args: ["-c", merge_script, ag_settings, ag_hook], must_succeed: false
+      stop_hook = "\"#{python3}\" \"#{bin_dir}/antigravity-stop-hook.py\""
+      system_command python3, args: ["#{bin_dir}/antigravity-hooks.py", "install", stop_hook], must_succeed: false
     end
   end
 
@@ -150,6 +154,8 @@ cask "quotapeek" do
         args:       [
           "-c",
           <<~'BASH',
+            hooks_tool="$HOME/Library/Application Support/QuotaPeek/bin/antigravity-hooks.py"
+            [ -f "$hooks_tool" ] && python3 "$hooks_tool" remove
             python3 - "$HOME/.claude/settings.json" "$HOME/.gemini/antigravity-cli/settings.json" <<'PY'
 import glob, json, os, sys, tempfile
 

@@ -8,7 +8,8 @@ enum Route: String, Codable, Equatable {
     /// Readings pushed by the agent itself: statusline hooks (Claude,
     /// Antigravity) and session logs (Codex).
     case injection
-    /// The web fallback, using the CLI's stored login (Claude, Codex).
+    /// The fallback when local data is stale: the web with the CLI's stored
+    /// login (Claude, Codex) or `agy -p /quota` (Antigravity).
     case keychain
     case none
 }
@@ -67,7 +68,7 @@ struct ProviderConfig: Codable, Equatable {
     }
 
     static func defaults(for provider: Provider) -> ProviderConfig {
-        ProviderConfig(routesEnabled: provider.supportsWebFallback ? [.injection, .keychain] : [.injection])
+        ProviderConfig(routesEnabled: [.injection, .keychain])
     }
 
     enum CodingKeys: String, CodingKey { case routesEnabled, notifyThresholdPercent }
@@ -84,6 +85,12 @@ struct ProviderConfig: Codable, Equatable {
 /// Everything QuotaPeek persists apart from UI preferences, stored as
 /// config.json in the support folder. Missing fields take their defaults.
 struct AppConfig: Codable, Equatable {
+    /// Bumped when an older saved file must be read differently:
+    /// 2 - Antigravity gained a fallback (`agy -p /quota`), on by default;
+    ///     files from before it get it turned on once.
+    static let currentVersion = 2
+
+    var version = AppConfig.currentVersion
     var accounts: [AccountConfig]
     var staleAfterSeconds: Int
     var collectionPaused: Bool
@@ -127,7 +134,7 @@ struct AppConfig: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case accounts, staleAfterSeconds, collectionPaused, statuslineShowOtherAgents, claude, codex, antigravity
+        case version, accounts, staleAfterSeconds, collectionPaused, statuslineShowOtherAgents, claude, codex, antigravity
     }
 
     init(from decoder: Decoder) throws {
@@ -143,6 +150,13 @@ struct AppConfig: Codable, Equatable {
         self.claude = provider(.claude, .claude)
         self.codex = provider(.codex, .codex)
         self.antigravity = provider(.antigravity, .antigravity)
+
+        let saved = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 1
+        if saved < 2, !antigravity.routesEnabled.contains(.keychain) {
+            antigravity.routesEnabled.append(.keychain)
+        }
+        // A newer app's file keeps its number.
+        self.version = max(saved, Self.currentVersion)
     }
 
     /// Skips account entries this version can't read instead of losing them all.
@@ -153,8 +167,11 @@ struct AppConfig: Codable, Equatable {
 }
 
 extension Provider {
-    /// Claude and Codex expose a usage endpoint the CLI's own login can read.
-    var supportsWebFallback: Bool { self != .antigravity }
+    /// Claude and Codex logins live in a config folder; agy has a single login.
+    var usesConfigDir: Bool { self != .antigravity }
+
+    /// What the fallback route is called in the UI.
+    var fallbackName: String { self == .antigravity ? "agy /quota" : "Web (CLI login)" }
 }
 
 /// What the UI shows for one account: its configuration plus the latest reading.

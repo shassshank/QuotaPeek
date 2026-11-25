@@ -20,7 +20,10 @@ struct AppConfigStore {
             return config
         }
         do {
-            return try JSONDecoder().decode(AppConfig.self, from: data)
+            let config = try JSONDecoder().decode(AppConfig.self, from: data)
+            // Written back when reading changed it (an older file upgraded).
+            if (try? Self.encode(config)) != data { try? save(config) }
+            return config
         } catch {
             let aside = url.appendingPathExtension("unreadable")
             try? FileManager.default.removeItem(at: aside)
@@ -32,10 +35,14 @@ struct AppConfigStore {
         }
     }
 
-    func save(_ config: AppConfig) throws {
+    private static func encode(_ config: AppConfig) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(config)
+        return try encoder.encode(config)
+    }
+
+    func save(_ config: AppConfig) throws {
+        let data = try Self.encode(config)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         try data.write(to: url, options: .atomic)

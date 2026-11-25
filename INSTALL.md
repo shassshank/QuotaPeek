@@ -14,15 +14,22 @@ themselves:
   as one fire-and-forget datagram on a Unix socket in
   `~/Library/Application Support/QuotaPeek/` and never waits for it. If the
   app isn't running the reading is simply dropped; the agent is unaffected.
+- **Antigravity after every turn**: `agy -p` runs draw no statusline, so a
+  `Stop` hook in `~/.gemini/config/hooks.json`
+  (`Scripts/antigravity-stop-hook.py`) tells the app a turn ended. The app
+  then runs `agy -p /quota --output-format json` (answered by agy locally,
+  no model turn, no quota used) at most once a minute, and validates the
+  output strictly before using it (`AgyQuotaCommand.swift`).
 - **Codex** writes its rate limits into its own session logs
   (`~/.codex/sessions/**/rollout-*.jsonl`); the app watches them with
   FSEvents.
-- **Web fallback** (Claude and Codex): when an account's local data is older
-  than 15 minutes and QuotaPeek is on screen, the app asks the provider's
-  usage endpoint with the CLI's saved login (read-only through `security`;
-  it never refreshes or stores tokens), at most every 10 minutes. Refresh
-  Now asks right away. Each provider's live and web sources can be turned
-  on or off in Settings → Accounts.
+- **Fallback**: when an account's local data is older than 15 minutes and
+  QuotaPeek is on screen, at most every 10 minutes, the app asks for fresh
+  numbers: Claude's and Codex's usage endpoints with the CLI's saved login
+  (read-only through `security`; it never refreshes or stores tokens), and
+  `agy -p /quota` for Antigravity. Refresh Now asks right away. Each
+  provider's live and fallback sources can be turned on or off in
+  Settings → Accounts.
 
 The app keeps only the latest reading per account in memory. It publishes
 them to `snapshot.json` (removed when the app quits), which the Claude Code

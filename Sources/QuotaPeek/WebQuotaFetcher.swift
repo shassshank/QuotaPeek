@@ -16,7 +16,6 @@ struct WebQuotaFetcher {
         case tokenExpired(String)
         case http(Int)
         case badResponse(String)
-        case unsupported
 
         var description: String {
             switch self {
@@ -24,7 +23,6 @@ struct WebQuotaFetcher {
             case .tokenExpired(let cli): return "login expired; run `\(cli)` once to refresh it"
             case .http(let code): return "HTTP \(code)"
             case .badResponse(let why): return "unexpected response: \(why)"
-            case .unsupported: return "no web fallback for this provider"
             }
         }
     }
@@ -48,7 +46,7 @@ struct WebQuotaFetcher {
         switch provider {
         case .claude: return try await fetchClaude(configDir: configDir)
         case .codex: return try await fetchCodex(configDir: configDir)
-        case .antigravity: throw FetchError.unsupported
+        case .antigravity: return try await AgyQuotaCommand().fetch()
         }
     }
 

@@ -50,6 +50,21 @@ final class AppConfigTests: XCTestCase {
         XCTAssertTrue(config.statuslineShowOtherAgents)
     }
 
+    func testFilesFromBeforeVersion2GetTheAgyFallbackOnce() throws {
+        let old = #"{"accounts": [], "antigravity": {"routesEnabled": ["injection"]}}"#
+        try Data(old.utf8).write(to: url)
+        let upgraded = AppConfigStore(url: url).load()
+        XCTAssertEqual(upgraded.antigravity.routesEnabled, [.injection, .keychain])
+        XCTAssertEqual(upgraded.version, AppConfig.currentVersion)
+        XCTAssertEqual(AppConfigStore(url: url).load(), upgraded) // saved back
+
+        // Turned off afterwards, it stays off.
+        var off = upgraded
+        off.antigravity.routesEnabled = [.injection]
+        try AppConfigStore(url: url).save(off)
+        XCTAssertEqual(AppConfigStore(url: url).load().antigravity.routesEnabled, [.injection])
+    }
+
     func testFirstRunSeedsDetectedAgentsAndSaves() throws {
         let config = AppConfigStore(url: url).load()
         XCTAssertEqual(config.accounts, AppConfigStore.detectedAccounts())
