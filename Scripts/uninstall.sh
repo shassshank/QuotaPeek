@@ -135,6 +135,12 @@ if [[ -f "$APP_SUPPORT/bin/antigravity-hooks.py" ]]; then
     python3 "$APP_SUPPORT/bin/antigravity-hooks.py" remove || true
 fi
 
+echo "==> Removing QuotaPeek's copy of the Codex login from the Keychain"
+# Only QuotaPeek's own copy; Codex's "Codex Auth" item is never touched.
+while /usr/bin/security delete-generic-password -s "QuotaPeek Codex Auth" >/dev/null 2>&1; do
+    echo "  removed a QuotaPeek Codex Auth item"
+done
+
 echo "==> Removing application support directory"
 if [[ -d "$APP_SUPPORT" ]]; then
     rm -rf "$APP_SUPPORT"
