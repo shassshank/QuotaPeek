@@ -60,6 +60,42 @@ final class WebQuotaFetcherTests: XCTestCase {
         }
     }
 
+    /// An expired QuotaPeek copy is deleted and the Codex CLI's item is read instead.
+    func testExpiredCodexCopyFallsBackToCLIItem() async {
+        let expired = Data(#"{"tokens":{"access_token":"eyJhbGciOiJub25lIn0.eyJleHAiOjE3MDAwMDAwMDAsInN1YiI6IngifQ.sig"}}"#.utf8)
+        final class Log: @unchecked Sendable { var events: [String] = [] }
+        let log = Log()
+        var fetcher = WebQuotaFetcher()
+        fetcher.codexCopy = CredentialCopy(read: { _ in log.events.append("copy.read"); return expired },
+                                           write: { _, _ in log.events.append("copy.write") },
+                                           delete: { _ in log.events.append("copy.delete") })
+        fetcher.readKeychain = { service, _ in log.events.append("keychain:\(service)"); return expired }
+        do {
+            _ = try await fetcher.fetch(provider: .codex, configDir: "/nonexistent/codex", interactive: true)
+            XCTFail("expected tokenExpired")
+        } catch {
+            XCTAssertEqual(error as? WebQuotaFetcher.FetchError, .tokenExpired("codex"))
+        }
+        // The CLI's token was expired too, so nothing is copied.
+        XCTAssertEqual(log.events, ["copy.read", "copy.delete", "keychain:Codex Auth"])
+    }
+
+    /// After a refused/unanswered prompt, background reads don't prompt again;
+    /// a user-initiated read does.
+    func testRefusedPromptBacksOffBackgroundReads() async {
+        final class Count: @unchecked Sendable { var n = 0 }
+        let reads = Count()
+        var fetcher = WebQuotaFetcher()
+        fetcher.codexCopy = .none
+        fetcher.readKeychain = { _, _ in reads.n += 1; return nil }
+        SecurityCLI.promptBackoff.block(WebQuotaFetcher.codexKeychainService)
+        defer { SecurityCLI.promptBackoff.clear(WebQuotaFetcher.codexKeychainService) }
+        _ = try? await fetcher.fetch(provider: .codex, configDir: "/nonexistent/codex")
+        XCTAssertEqual(reads.n, 0)
+        _ = try? await fetcher.fetch(provider: .codex, configDir: "/nonexistent/codex", interactive: true)
+        XCTAssertEqual(reads.n, 1)
+    }
+
     func testMissingCredentials() async {
         var fetcher = WebQuotaFetcher()
         fetcher.readKeychain = { _, _ in nil }
