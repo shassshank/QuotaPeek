@@ -50,7 +50,19 @@ final class QuotaStore {
             readings[reading.key] = reading
             return .changed
         }
-        let (merged, newer, older) = QuotaWindows.merge(existing: existing.data, incoming: reading.data)
+        if Self.isAuthoritative(reading) {
+            // `agy -p /quota` is agy's own current account state, and agy's
+            // usage decays over time within a window, so the latest report
+            // wins outright (including windows it no longer reports).
+            guard reading.observedAtMs >= existing.observedAtMs else { return .ignored }
+            readings[reading.key] = reading
+            return reading.data == existing.data ? .timestampOnly : .changed
+        }
+        let current = QuotaWindows.droppingExpired(existing.data, missingFrom: reading.data,
+                                                   nowSec: Int(reading.observedAtMs / 1000))
+        var (merged, newer, older) = QuotaWindows.merge(existing: current, incoming: reading.data)
+        // Dropping a finished window is itself an update worth storing.
+        if current != existing.data, !older { newer = true }
         if !newer {
             // Nothing in the reading moves any window forward. Only a reading
             // that fully agrees (not stale on any window) refreshes the time.
@@ -64,6 +76,11 @@ final class QuotaStore {
         stored.observedAtMs = max(existing.observedAtMs, reading.observedAtMs)
         readings[reading.key] = stored
         return merged == existing.data ? .timestampOnly : .changed
+    }
+
+    /// Readings that replace the stored data instead of merging per window.
+    static func isAuthoritative(_ reading: LocalReading) -> Bool {
+        reading.provider == .antigravity && reading.source == .web
     }
 
     func reading(provider: Provider, configDir: String) -> LocalReading? {
@@ -91,6 +108,23 @@ enum QuotaWindows {
         if newPct > oldPct + percentTolerance { return 1 }
         if newPct < oldPct - percentTolerance { return -1 }
         return 0
+    }
+
+    /// Clears stored windows that `incoming` does not report and whose reset
+    /// has already passed: such a window is over, so its absence from a new
+    /// reading is not "older" information (e.g. agy dropping the Claude/GPT group).
+    static func droppingExpired(_ existing: ProviderData, missingFrom incoming: ProviderData, nowSec: Int) -> ProviderData {
+        var out = existing
+        func drop(_ pct: WritableKeyPath<ProviderData, Double?>, _ reset: WritableKeyPath<ProviderData, Int?>) {
+            guard incoming[keyPath: pct] == nil, let at = out[keyPath: reset], at < nowSec else { return }
+            out[keyPath: pct] = nil
+            out[keyPath: reset] = nil
+        }
+        drop(\.usedPercent5h, \.resetsAt5h)
+        drop(\.usedPercentWeekly, \.resetsAtWeekly)
+        drop(\.usedPercent5hThirdParty, \.resetsAt5hThirdParty)
+        drop(\.usedPercentWeeklyThirdParty, \.resetsAtWeeklyThirdParty)
+        return out
     }
 
     /// Per-window best of both. `newer`: some window moved forward;

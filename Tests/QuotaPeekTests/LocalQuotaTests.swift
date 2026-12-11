@@ -108,6 +108,48 @@ final class QuotaStoreTests: XCTestCase {
         XCTAssertEqual(store.reading(provider: .claude, configDir: "/c")?.data.usedPercent5h, 1)
     }
 
+    /// agy's usage decays within a window (seen live: weekly 4.2% -> 3.3% used,
+    /// same reset). Its /quota report is current state, so it must replace the
+    /// stored numbers - including Claude/GPT windows it no longer reports.
+    func testAgyQuotaReportReplacesHigherStoredNumbers() {
+        let store = QuotaStore()
+        let stored = ProviderData(usedPercent5h: 0.2, resetsAt5h: 1_796_699_601, usedPercentWeekly: 4, resetsAtWeekly: 1_797_268_401,
+                                  usedPercent5hThirdParty: 0, resetsAt5hThirdParty: 1_796_070_228,
+                                  usedPercentWeeklyThirdParty: 0, resetsAtWeeklyThirdParty: 1_796_657_028)
+        let report = ProviderData(usedPercent5h: 0.2, resetsAt5h: 1_796_699_601, usedPercentWeekly: 3.3, resetsAtWeekly: 1_797_268_401)
+        func r(_ d: ProviderData, _ ms: Int64, _ source: LocalReading.Source) -> LocalReading {
+            LocalReading(provider: .antigravity, configDir: "", observedAtMs: ms, source: source, data: d)
+        }
+        store.apply(r(stored, 1_796_682_440_000, .web))
+        XCTAssertEqual(store.apply(r(report, 1_796_686_000_000, .web)), .changed)
+        XCTAssertEqual(store.reading(provider: .antigravity, configDir: "")?.data, report)
+        XCTAssertEqual(store.reading(provider: .antigravity, configDir: "")?.observedAtMs, 1_796_686_000_000)
+        // Same numbers later: still fresh, not ignored.
+        XCTAssertEqual(store.apply(r(report, 1_796_686_100_000, .web)), .timestampOnly)
+        // An out-of-order older report never overwrites a newer one.
+        XCTAssertEqual(store.apply(r(stored, 1_796_686_050_000, .web)), .ignored)
+    }
+
+    /// A stored window whose reset has passed is over: a hook reading that no
+    /// longer reports it is not "older", and the dead window is dropped.
+    func testExpiredWindowMissingFromReadingIsDropped() {
+        let store = QuotaStore()
+        let stored = ProviderData(usedPercent5h: 10, resetsAt5h: 50_000, usedPercentWeekly: 20, resetsAtWeekly: 900_000,
+                                  usedPercent5hThirdParty: 5, resetsAt5hThirdParty: 3_000)
+        let next = ProviderData(usedPercent5h: 10, resetsAt5h: 50_000, usedPercentWeekly: 20, resetsAtWeekly: 900_000)
+        func r(_ d: ProviderData, _ ms: Int64) -> LocalReading {
+            LocalReading(provider: .antigravity, configDir: "", observedAtMs: ms, source: .hook, data: d)
+        }
+        store.apply(r(stored, 1_000_000))
+        XCTAssertEqual(store.apply(r(next, 4_000_000)), .changed)
+        XCTAssertNil(store.reading(provider: .antigravity, configDir: "")?.data.usedPercent5hThirdParty)
+        // A window that is still running is protected as before.
+        let live = ProviderData(usedPercent5h: 10, resetsAt5h: 50_000, usedPercentWeekly: 20, resetsAtWeekly: 900_000,
+                                usedPercent5hThirdParty: 5, resetsAt5hThirdParty: 60_000)
+        XCTAssertEqual(store.apply(r(live, 5_000_000)), .changed)
+        XCTAssertEqual(store.apply(r(next, 6_000_000)), .ignored)
+    }
+
     func testMixedReadingTakesBestOfEachWindow() {
         let a = ProviderData(usedPercent5h: 50, resetsAt5h: 10_000, usedPercentWeekly: 40, resetsAtWeekly: 900_000)
         let b = ProviderData(usedPercent5h: 20, resetsAt5h: 5_000, usedPercentWeekly: 44, resetsAtWeekly: 900_000)

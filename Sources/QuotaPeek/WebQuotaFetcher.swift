@@ -41,11 +41,16 @@ struct WebQuotaFetcher {
         return URLSession(configuration: config)
     }()
     var readKeychain: (_ service: String, _ account: String?) async -> Data? = SecurityCLI.findGenericPassword
+    /// QuotaPeek's own copy of the Codex login, so the CLI's Keychain item
+    /// (which prompts) is read only when the copy is missing or rejected.
+    var codexCopy: CredentialCopy = .keychain(service: CredentialCopy.codexService)
 
-    func fetch(provider: Provider, configDir: String?) async throws -> ProviderData {
+    /// `interactive`: the user asked for this read (Refresh, Test), so a
+    /// Keychain prompt refused earlier may be shown again.
+    func fetch(provider: Provider, configDir: String?, interactive: Bool = false) async throws -> ProviderData {
         switch provider {
         case .claude: return try await fetchClaude(configDir: configDir)
-        case .codex: return try await fetchCodex(configDir: configDir)
+        case .codex: return try await fetchCodex(configDir: configDir, interactive: interactive)
         case .antigravity: return try await AgyQuotaCommand().fetch()
         }
     }
@@ -110,14 +115,44 @@ struct WebQuotaFetcher {
         return "cli|" + digest.map { String(format: "%02x", $0) }.joined().prefix(16)
     }
 
-    func fetchCodex(configDir: String?) async throws -> ProviderData {
+    static let codexKeychainService = "Codex Auth"
+
+    /// Uses QuotaPeek's own copy of the Codex login while it works; reads the
+    /// Codex CLI's Keychain item (which can show a prompt) only when there is
+    /// no copy or the copy is expired or rejected, then refreshes the copy.
+    func fetchCodex(configDir: String?, interactive: Bool = false) async throws -> ProviderData {
         let home = LocalQuotaParser.canonicalConfigDir(configDir, provider: .codex)
-        var raw = await readKeychain("Codex Auth", Self.codexKeychainAccount(codexHome: home))
+        let account = Self.codexKeychainAccount(codexHome: home)
+
+        if let copy = await codexCopy.read(account) {
+            do {
+                return try await fetchCodexUsage(raw: copy)
+            } catch FetchError.tokenExpired, FetchError.noCredentials {
+                await codexCopy.delete(account) // stale copy: fall back to the CLI's login
+            }
+        }
+
+        var raw: Data?
+        if interactive || !SecurityCLI.promptBackoff.isBlocked(Self.codexKeychainService) {
+            raw = await readKeychain(Self.codexKeychainService, account)
+        }
+        let fromKeychain = raw != nil
         if raw == nil {
             raw = FileManager.default.contents(atPath: (home as NSString).appendingPathComponent("auth.json"))
         }
-        guard let raw,
-              let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+        guard let raw else {
+            if !interactive, SecurityCLI.promptBackoff.isBlocked(Self.codexKeychainService) {
+                throw FetchError.noCredentials("Keychain access to Codex Auth was not granted; press Refresh to be asked again")
+            }
+            throw FetchError.noCredentials("Codex Auth / auth.json")
+        }
+        let data = try await fetchCodexUsage(raw: raw)
+        if fromKeychain { await codexCopy.write(account, raw) }
+        return data
+    }
+
+    private func fetchCodexUsage(raw: Data) async throws -> ProviderData {
+        guard let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
               let tokens = obj["tokens"] as? [String: Any],
               let token = tokens["access_token"] as? String, !token.isEmpty else {
             throw FetchError.noCredentials("Codex Auth / auth.json")
@@ -179,13 +214,69 @@ struct WebQuotaFetcher {
 /// granted to it once keeps working across app updates.
 /// Bounded by a timeout because `security` has been seen to hang.
 enum SecurityCLI {
+    /// Reading another app's item can put up a Keychain prompt; give the user
+    /// time to answer it. (5 s used to kill `security` under the open prompt,
+    /// so "Always Allow" never stuck and the prompt came back every time.)
+    static let promptTimeout: TimeInterval = 120
+    /// After a prompt is refused or left unanswered, background reads leave
+    /// that item alone this long instead of prompting on every popover open.
+    static let promptBackoffInterval: TimeInterval = 3600
+    /// `security` exit status for "item not found": no prompt was involved.
+    static let notFoundStatus: Int32 = 44
+
+    static let promptBackoff = PromptBackoff()
+
+    final class PromptBackoff: @unchecked Sendable {
+        private let lock = NSLock()
+        private var blockedUntil: [String: Date] = [:]
+
+        func isBlocked(_ service: String, now: Date = Date()) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return (blockedUntil[service] ?? .distantPast) > now
+        }
+
+        func block(_ service: String, for interval: TimeInterval = SecurityCLI.promptBackoffInterval) {
+            lock.lock(); defer { lock.unlock() }
+            blockedUntil[service] = Date().addingTimeInterval(interval)
+        }
+
+        func clear(_ service: String) {
+            lock.lock(); defer { lock.unlock() }
+            blockedUntil[service] = nil
+        }
+    }
+
     static func findGenericPassword(service: String, account: String?) async -> Data? {
         var args = ["find-generic-password", "-s", service, "-w"]
         if let account { args += ["-a", account] }
-        return await run(args, timeout: 5)
+        let result = await runWithStatus(args, timeout: promptTimeout)
+        switch result {
+        case .output(let data):
+            promptBackoff.clear(service)
+            return data
+        case .exited(let status) where status == notFoundStatus:
+            return nil
+        case .exited(let status):
+            ErrorLog.warning("Keychain read of \(service) was refused (security exit \(status)); not asking again for an hour")
+            promptBackoff.block(service)
+            return nil
+        case .timedOut:
+            ErrorLog.warning("Keychain prompt for \(service) was not answered; not asking again for an hour")
+            promptBackoff.block(service)
+            return nil
+        case .failedToLaunch:
+            return nil
+        }
     }
 
-    static func run(_ args: [String], timeout: TimeInterval) async -> Data? {
+    static func run(_ args: [String], timeout: TimeInterval, stdin: Data? = nil) async -> Data? {
+        if case .output(let data) = await runWithStatus(args, timeout: timeout, stdin: stdin) { return data }
+        return nil
+    }
+
+    enum Result { case output(Data?), exited(Int32), timedOut, failedToLaunch }
+
+    static func runWithStatus(_ args: [String], timeout: TimeInterval, stdin: Data? = nil) async -> Result {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let process = Process()
@@ -194,31 +285,86 @@ enum SecurityCLI {
                 let out = Pipe()
                 process.standardOutput = out
                 process.standardError = FileHandle.nullDevice
-                do { try process.run() } catch {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let deadline = DispatchTime.now() + timeout
+                let input = stdin.map { _ in Pipe() }
+                process.standardInput = input ?? FileHandle.nullDevice
                 let done = DispatchSemaphore(value: 0)
                 process.terminationHandler = { _ in done.signal() }
+                do { try process.run() } catch {
+                    continuation.resume(returning: .failedToLaunch)
+                    return
+                }
+                if let input, let stdin {
+                    // Secrets go over stdin, never argv (visible to `ps`).
+                    try? input.fileHandleForWriting.write(contentsOf: stdin)
+                    try? input.fileHandleForWriting.close()
+                }
                 var data = Data()
                 let reader = DispatchQueue(label: "com.quotapeek.security.read")
                 reader.async { data = out.fileHandleForReading.readDataToEndOfFile() }
-                if done.wait(timeout: deadline) == .timedOut {
+                if done.wait(timeout: .now() + timeout) == .timedOut {
                     process.terminate()
-                    ErrorLog.warning("security timed out reading \(args.dropFirst(2).first ?? "?")")
-                    continuation.resume(returning: nil)
+                    ErrorLog.warning("security timed out (\(args.first ?? "?") \(args.dropFirst(2).first ?? ""))")
+                    continuation.resume(returning: .timedOut)
                     return
                 }
                 reader.sync {}
                 guard process.terminationStatus == 0 else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .exited(process.terminationStatus))
                     return
                 }
                 var trimmed = data
                 while let last = trimmed.last, last == 0x0A || last == 0x0D { trimmed.removeLast() }
-                continuation.resume(returning: trimmed.isEmpty ? nil : trimmed)
+                continuation.resume(returning: .output(trimmed.isEmpty ? nil : trimmed))
             }
         }
+    }
+}
+
+/// QuotaPeek's own copy of a CLI login, kept in the login Keychain under a
+/// QuotaPeek service name. It is written by `/usr/bin/security` with only
+/// `security` trusted, so reading it back never shows a prompt, and the trust
+/// survives app updates (ad-hoc signing changes the app's identity on every
+/// build, which would re-prompt for an item owned by the app itself).
+/// The copy is used until the service rejects it; then the CLI's own item is
+/// read again and the copy replaced.
+struct CredentialCopy {
+    static let codexService = "QuotaPeek Codex Auth"
+
+    var read: (_ account: String) async -> Data?
+    var write: (_ account: String, _ secret: Data) async -> Void
+    var delete: (_ account: String) async -> Void
+
+    /// Does nothing: for tests, which must never touch the user's Keychain.
+    static let none = CredentialCopy(read: { _ in nil }, write: { _, _ in }, delete: { _ in })
+
+    private static let isRunningTests = NSClassFromString("XCTestCase") != nil
+
+    static func keychain(service: String) -> CredentialCopy {
+        guard !isRunningTests else { return .none }
+        return CredentialCopy(
+            read: { account in
+                await SecurityCLI.run(["find-generic-password", "-s", service, "-a", account, "-w"], timeout: 10)
+            },
+            write: { account, secret in
+                // `security -i` reads the command from stdin, so the secret
+                // (hex, -X) never appears in any process's arguments.
+                let hex = secret.map { String(format: "%02x", $0) }.joined()
+                let command = "add-generic-password -U -s \(quoted(service)) -a \(quoted(account))"
+                    + " -l \(quoted(service)) -T /usr/bin/security -X \(hex)\n"
+                _ = await SecurityCLI.runWithStatus(["-i"], timeout: 10, stdin: Data(command.utf8))
+                // `security -i` exits 0 even when its command fails: verify.
+                let saved = await SecurityCLI.run(["find-generic-password", "-s", service, "-a", account, "-w"], timeout: 10)
+                if saved != secret {
+                    ErrorLog.warning("could not save the \(service) copy; the Codex login will be read from its own item")
+                }
+            },
+            delete: { account in
+                _ = await SecurityCLI.runWithStatus(["delete-generic-password", "-s", service, "-a", account], timeout: 10)
+            })
+    }
+
+    /// Double-quoted for `security -i`'s command parser.
+    private static func quoted(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 }

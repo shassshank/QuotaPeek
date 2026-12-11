@@ -160,6 +160,7 @@ final class UsageStore: ObservableObject {
         let previous = quotaStore.readings[reading.key]
         switch quotaStore.apply(reading) {
         case .ignored:
+            logIgnored(reading, previous: previous)
             return
         case .timestampOnly:
             // Same numbers, newer time: only the "updated" time would move,
@@ -176,6 +177,33 @@ final class UsageStore: ObservableObject {
         }
         lastTimestampOnlyRecompute[reading.key] = Date()
         recomputeAccounts()
+    }
+
+    /// Last time an ignored reading was written to errors.log, per key.
+    private var lastIgnoredLog: [String: Date] = [:]
+
+    /// A dropped reading used to vanish without a trace; say so. Exact repeats
+    /// (a re-read log line) are not worth a word. Hooks and logs routinely
+    /// resend older numbers (idle sessions), so those go to the unified log
+    /// only; a dropped web/`/quota` read is unexpected and also goes to
+    /// errors.log, at most hourly per account.
+    private func logIgnored(_ reading: LocalReading, previous: LocalReading?) {
+        guard reading.data != previous?.data else { return }
+        func fmt(_ d: ProviderData?) -> String {
+            guard let d else { return "none" }
+            let parts: [(String, Double?)] = [("5h", d.usedPercent5h), ("wk", d.usedPercentWeekly),
+                                              ("3p5h", d.usedPercent5hThirdParty), ("3pwk", d.usedPercentWeeklyThirdParty)]
+            return parts.compactMap { name, v in v.map { "\(name) \(String(format: "%.1f", $0))%" } }
+                .joined(separator: ", ")
+        }
+        let message = "\(reading.provider.rawValue) \(reading.source.rawValue) reading ignored as older than stored "
+            + "(incoming: \(fmt(reading.data)); stored: \(fmt(previous?.data)))"
+        if reading.source == .web, Date().timeIntervalSince(lastIgnoredLog[reading.key] ?? .distantPast) >= 3600 {
+            lastIgnoredLog[reading.key] = Date()
+            ErrorLog.notice(message)
+        } else {
+            ErrorLog.info(message)
+        }
     }
 
     // MARK: - Accounts
@@ -351,7 +379,7 @@ final class UsageStore: ObservableObject {
                 && now.timeIntervalSince(lastWebAttempt[$0.id] ?? .distantPast) > manualRefreshMinInterval
         }
         await withTaskGroup(of: Void.self) { group in
-            for account in targets { group.addTask { await self.fetchFromWeb(account) } }
+            for account in targets { group.addTask { await self.fetchFromWeb(account, interactive: true) } }
         }
         recomputeAccounts()
     }
@@ -396,15 +424,21 @@ final class UsageStore: ObservableObject {
         return config.accounts.first { $0.provider == .antigravity }
     }
 
-    private func fetchFromWeb(_ account: AccountConfig) async {
-        guard !webFetchInFlight.contains(account.id) else { return }
+    /// `interactive`: the user asked (Refresh), so a Keychain prompt that was
+    /// refused earlier may be shown again; background reads never re-prompt
+    /// inside the backoff window.
+    private func fetchFromWeb(_ account: AccountConfig, interactive: Bool = false) async {
+        let label = "\(account.provider.rawValue)/\(account.label)"
+        guard !webFetchInFlight.contains(account.id) else {
+            ErrorLog.info("fallback \(label): skipped, a fetch is already running")
+            return
+        }
         lastWebAttempt[account.id] = Date()
         webFetchInFlight.insert(account.id)
         defer { webFetchInFlight.remove(account.id) }
         let configDir = account.credentialLocation.configDir
-        let label = "\(account.provider.rawValue)/\(account.label)"
         do {
-            let data = try await webFetcher.fetch(provider: account.provider, configDir: configDir)
+            let data = try await webFetcher.fetch(provider: account.provider, configDir: configDir, interactive: interactive)
             // Logged on recovery only: agy's read runs after every turn.
             if webIssue[account.id] != nil || account.provider != .antigravity {
                 ErrorLog.info("fallback \(label): ok")
@@ -430,7 +464,8 @@ final class UsageStore: ObservableObject {
         switch route {
         case .keychain:
             do {
-                let data = try await webFetcher.fetch(provider: account.provider, configDir: account.credentialLocation.configDir)
+                let data = try await webFetcher.fetch(provider: account.provider, configDir: account.credentialLocation.configDir,
+                                                      interactive: true)
                 let pct = [data.usedPercent5h, data.usedPercentWeekly].compactMap { $0 }.map { String(format: "%.0f%% used", $0) }
                 let source = account.provider == .antigravity ? "agy /quota" : "Web usage"
                 return RouteCheckResult(ok: true, message: "\(source) read: \(pct.joined(separator: " / ")).")
