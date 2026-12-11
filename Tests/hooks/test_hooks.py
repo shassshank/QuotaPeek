@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s Tests/hooks
 """
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -103,6 +104,75 @@ class HookTests(unittest.TestCase):
             out = subprocess.run([sys.executable, os.path.join(SCRIPTS, name)], input="not json",
                                  capture_output=True, text=True, env=env, timeout=10)
             self.assertEqual((out.returncode, out.stdout.strip()), (0, fallback))
+
+    def test_antigravity_stop_hook_pings_the_app(self):
+        sock = self.bind()
+        stop_input = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "conversationId": "c"}
+        env = dict(os.environ, QUOTAPEEK_SUPPORT_DIR=self.dir)
+        env.pop("QUOTAPEEK_AGY_PROBE", None)
+        out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "antigravity-stop-hook.py")],
+                             input=json.dumps(stop_input), capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), {})  # agy lets the turn end
+        msg = json.loads(sock.recv(65536))
+        self.assertEqual((msg["v"], msg["provider"], msg["event"]), (1, "antigravity", "turn_end"))
+
+    def test_antigravity_stop_hook_is_quiet_during_quotapeeks_own_probe(self):
+        sock = self.bind()
+        sock.settimeout(0.3)
+        env = dict(os.environ, QUOTAPEEK_SUPPORT_DIR=self.dir, QUOTAPEEK_AGY_PROBE="1")
+        out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "antigravity-stop-hook.py")],
+                             input="{}", capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "{}"))
+        with self.assertRaises(socket.timeout):
+            sock.recv(65536)
+
+
+class AgyHooksConfigTests(unittest.TestCase):
+    """antigravity-hooks.py: adds/removes only QuotaPeek's entry in hooks.json."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="qpcfg")
+        self.path = os.path.join(self.dir, "config", "hooks.json")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def run_tool(self, *args):
+        env = dict(os.environ, QUOTAPEEK_AGY_HOOKS_PATH=self.path)
+        out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "antigravity-hooks.py"), *args],
+                             capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out
+
+    def read(self):
+        with open(self.path) as f:
+            return json.load(f)
+
+    def test_install_creates_file_and_remove_deletes_it(self):
+        self.run_tool("install", "python3 stop.py")
+        self.assertEqual(self.read(), {"quotapeek": {"Stop": [
+            {"type": "command", "command": "python3 stop.py", "timeout": 5}]}})
+        self.run_tool("install", "python3 stop.py")  # idempotent
+        self.run_tool("remove")
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_other_hooks_are_kept(self):
+        os.makedirs(os.path.dirname(self.path))
+        mine = {"lint": {"PostToolUse": [{"matcher": "*", "hooks": [{"command": "lint.sh"}]}]}}
+        with open(self.path, "w") as f:
+            json.dump(mine, f)
+        self.run_tool("install", "python3 stop.py")
+        self.assertEqual(set(self.read()), {"lint", "quotapeek"})
+        self.run_tool("remove")
+        self.assertEqual(self.read(), mine)
+
+    def test_invalid_json_is_never_rewritten(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w") as f:
+            f.write("{broken")
+        out = self.run_tool("install", "python3 stop.py")
+        self.assertIn("not valid JSON", out.stdout)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), "{broken")
 
 
 if __name__ == "__main__":

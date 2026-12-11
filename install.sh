@@ -8,6 +8,8 @@
 #   - registers the statusLine hook in ~/.claude/settings.json and
 #     ~/.gemini/antigravity-cli/settings.json (merged in, existing settings
 #     preserved); the hooks send each reading to the running app
+#   - adds a Stop hook for agy in ~/.gemini/config/hooks.json, so the app
+#     re-reads agy's quota after every turn, `agy -p` runs included
 #
 # There is no background service: the app reads the agents' hooks and
 # Codex's session logs itself, and on first launch adds an account for each
@@ -118,6 +120,8 @@ if [[ "$MODE" == "local" ]]; then
     cp -R "$REPO_DIR/.build/release/QuotaPeek.app" "$APP_BUNDLE_DEST"
     cp "$REPO_DIR/Scripts/claude-statusline-hook.py" "$BIN_DIR/"
     cp "$REPO_DIR/Scripts/antigravity-statusline-hook.py" "$BIN_DIR/"
+    cp "$REPO_DIR/Scripts/antigravity-stop-hook.py" "$BIN_DIR/"
+    cp "$REPO_DIR/Scripts/antigravity-hooks.py" "$BIN_DIR/"
     cp "$REPO_DIR/Scripts/quotapeek_hook.py" "$BIN_DIR/"
     cp "$REPO_DIR/Scripts/uninstall.sh" "$BIN_DIR/uninstall.sh"
     cp "$REPO_DIR/Scripts/run-with-log-rotation.sh" "$BIN_DIR/run-with-log-rotation.sh"
@@ -207,6 +211,8 @@ if [[ "$MODE" == "remote" || "$MODE" == "fromdir" ]]; then
     fi
     cp "$SOURCE_DIR/claude-statusline-hook.py" "$BIN_DIR/"
     cp "$SOURCE_DIR/antigravity-statusline-hook.py" "$BIN_DIR/"
+    cp "$SOURCE_DIR/antigravity-stop-hook.py" "$BIN_DIR/"
+    cp "$SOURCE_DIR/antigravity-hooks.py" "$BIN_DIR/"
     cp "$SOURCE_DIR/quotapeek_hook.py" "$BIN_DIR/"
     cp "$SOURCE_DIR/run-with-log-rotation.sh" "$BIN_DIR/"
     cp "$SOURCE_DIR/uninstall.sh" "$BIN_DIR/"
@@ -326,6 +332,7 @@ else
 fi
 if security find-generic-password -s gemini -a antigravity >/dev/null 2>&1; then
     merge_statusline "$HOME/.gemini/antigravity-cli/settings.json" "\"$PYTHON3\" \"$BIN_DIR/antigravity-statusline-hook.py\""
+    "$PYTHON3" "$BIN_DIR/antigravity-hooks.py" install "\"$PYTHON3\" \"$BIN_DIR/antigravity-stop-hook.py\""
 else
     echo "  antigravity not detected; skipping Antigravity statusLine hook."
 fi

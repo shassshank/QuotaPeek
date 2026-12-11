@@ -146,6 +146,15 @@ enum LocalQuotaParser {
         return LocalReading(provider: provider, configDir: configDir, observedAtMs: observedAtMs, source: .hook, data: data)
     }
 
+    /// `{"v":1,"provider":"antigravity","event":"turn_end"}`, sent by the agy
+    /// Stop hook when a turn ends (interactive or `agy -p`). Carries no quota.
+    static func turnEnded(_ bytes: Data) -> Provider? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+              (obj["v"] as? Int) == 1, obj["event"] as? String == "turn_end",
+              let raw = obj["provider"] as? String else { return nil }
+        return Provider(rawValue: raw)
+    }
+
     /// Claude Code statusline payload: `rate_limits.five_hour` / `seven_day`,
     /// each with `used_percentage` (or `used_percent`) and `resets_at`.
     static func claude(_ payload: [String: Any]) -> ProviderData? {

@@ -48,6 +48,10 @@ final class UsageStore: ObservableObject {
     /// Why the last web attempt for an account failed; cleared on success.
     private var webIssue: [String: String] = [:]
     private var justWoke = false
+    /// agy's Stop hook asks for a quota read after each turn; turns closer
+    /// together than this share one trailing read.
+    private let agyTurnRefreshMinInterval: TimeInterval = 60
+    private var agyPendingRefresh: Task<Void, Never>?
     private var isPopoverVisible = false
     private var isWidgetVisible = false
     /// Collectors run only between start() and stop().
@@ -87,6 +91,8 @@ final class UsageStore: ObservableObject {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
         stopCollectors()
+        agyPendingRefresh?.cancel()
+        agyPendingRefresh = nil
         snapshotWriter.remove()
     }
 
@@ -101,6 +107,10 @@ final class UsageStore: ObservableObject {
     private func startCollectors() {
         if datagramListener == nil {
             let listener = DatagramListener(path: AppPaths.socketPath) { [weak self] bytes in
+                if let provider = LocalQuotaParser.turnEnded(bytes) {
+                    Task { @MainActor in if provider == .antigravity { self?.agyTurnEnded() } }
+                    return
+                }
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                 guard let reading = LocalQuotaParser.datagram(bytes, nowMs: nowMs) else {
                     ErrorLog.warning("hook datagram ignored: unparseable (\(bytes.count) bytes)")
@@ -361,9 +371,29 @@ final class UsageStore: ObservableObject {
 
     private func webEligibleAccounts() -> [AccountConfig] {
         config.accounts.filter {
-            $0.provider.supportsWebFallback && config.config(for: $0.provider).routesEnabled.contains(.keychain)
+            config.config(for: $0.provider).routesEnabled.contains(.keychain)
                 && !webFetchInFlight.contains($0.id)
         }
+    }
+
+    /// An agy turn just ended, so its quota moved: run `agy -p /quota` now,
+    /// or once at the end of `agyTurnRefreshMinInterval` if one ran recently.
+    func agyTurnEnded() {
+        guard isStarted, agyPendingRefresh == nil, let account = agyFallbackAccount() else { return }
+        let wait = agyTurnRefreshMinInterval - Date().timeIntervalSince(lastWebAttempt[account.id] ?? .distantPast)
+        agyPendingRefresh = Task { [weak self] in
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            guard let self, !Task.isCancelled else { return }
+            self.agyPendingRefresh = nil
+            // Settings may have changed while waiting.
+            guard self.isStarted, let account = self.agyFallbackAccount() else { return }
+            await self.fetchFromWeb(account)
+        }
+    }
+
+    private func agyFallbackAccount() -> AccountConfig? {
+        guard !config.collectionPaused, config.config(for: .antigravity).routesEnabled.contains(.keychain) else { return nil }
+        return config.accounts.first { $0.provider == .antigravity }
     }
 
     private func fetchFromWeb(_ account: AccountConfig) async {
@@ -375,15 +405,18 @@ final class UsageStore: ObservableObject {
         let label = "\(account.provider.rawValue)/\(account.label)"
         do {
             let data = try await webFetcher.fetch(provider: account.provider, configDir: configDir)
+            // Logged on recovery only: agy's read runs after every turn.
+            if webIssue[account.id] != nil || account.provider != .antigravity {
+                ErrorLog.info("fallback \(label): ok")
+            }
             webIssue[account.id] = nil
-            ErrorLog.info("web fallback \(label): ok")
             applyLocalReading(LocalReading(
                 provider: account.provider,
                 configDir: LocalQuotaParser.canonicalConfigDir(configDir, provider: account.provider),
                 observedAtMs: Int64(Date().timeIntervalSince1970 * 1000), source: .web, data: data))
         } catch {
-            let message = (error as? WebQuotaFetcher.FetchError)?.description ?? error.localizedDescription
-            if webIssue[account.id] != message { ErrorLog.warning("web fallback \(label): \(message)") }
+            let message = Self.describe(error)
+            if webIssue[account.id] != message { ErrorLog.warning("fallback \(label): \(message)") }
             webIssue[account.id] = message
         }
         recomputeAccounts()
@@ -396,16 +429,13 @@ final class UsageStore: ObservableObject {
         }
         switch route {
         case .keychain:
-            guard account.provider.supportsWebFallback else {
-                return RouteCheckResult(ok: false, message: "No web fallback for \(account.provider.displayName).")
-            }
             do {
                 let data = try await webFetcher.fetch(provider: account.provider, configDir: account.credentialLocation.configDir)
-                let pct = [data.usedPercent5h, data.usedPercentWeekly].compactMap { $0 }.map { String(format: "%.0f%%", $0) }
-                return RouteCheckResult(ok: true, message: "Web usage read: \(pct.joined(separator: " / ")).")
+                let pct = [data.usedPercent5h, data.usedPercentWeekly].compactMap { $0 }.map { String(format: "%.0f%% used", $0) }
+                let source = account.provider == .antigravity ? "agy /quota" : "Web usage"
+                return RouteCheckResult(ok: true, message: "\(source) read: \(pct.joined(separator: " / ")).")
             } catch {
-                let message = (error as? WebQuotaFetcher.FetchError)?.description ?? error.localizedDescription
-                return RouteCheckResult(ok: false, message: message)
+                return RouteCheckResult(ok: false, message: Self.describe(error))
             }
         case .injection, .none:
             guard let reading = localReading(for: account), reading.source != .web else {
@@ -419,6 +449,14 @@ final class UsageStore: ObservableObject {
             }
             let age = RelativeDateFormatting.format(reading.observedAtMs / 1000)
             return RouteCheckResult(ok: true, message: "Last reading from the agent: \(age).")
+        }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        switch error {
+        case let e as WebQuotaFetcher.FetchError: return e.description
+        case let e as AgyQuotaCommand.Failure: return e.description
+        default: return error.localizedDescription
         }
     }
 

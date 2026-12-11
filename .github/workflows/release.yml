@@ -63,6 +63,8 @@ jobs:
           # Hook scripts and the module they share
           cp Scripts/claude-statusline-hook.py "$STAGING/"
           cp Scripts/antigravity-statusline-hook.py "$STAGING/"
+          cp Scripts/antigravity-stop-hook.py "$STAGING/"
+          cp Scripts/antigravity-hooks.py "$STAGING/"
           cp Scripts/quotapeek_hook.py "$STAGING/"
           # Utility scripts
           cp Scripts/run-with-log-rotation.sh "$STAGING/"

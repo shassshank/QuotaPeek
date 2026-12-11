@@ -365,7 +365,13 @@ private struct AccountsSettingsTab: View {
 
             routeToggleRow(for: account, route: .injection, label: liveRouteLabel(account.provider), binding: binding)
 
-            if account.provider.supportsWebFallback {
+            if account.provider == .antigravity {
+                routeToggleRow(for: account, route: .keychain, label: "Ask agy for its quota (agy -p /quota)", binding: binding)
+                Text("Runs after each agy turn, including `agy -p` runs (at most once a minute), and when the data is stale. /quota is answered by agy locally and uses no quota.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 18)
+            } else {
                 routeToggleRow(for: account, route: .keychain, label: "Web fallback when local data is stale", binding: binding)
                 Text("Uses the CLI's saved login, read-only, only while QuotaPeek is on screen and the agent hasn't reported for 15 minutes (at most every 10 minutes).")
                     .font(.caption2)
@@ -554,7 +560,7 @@ private struct AddAccountSheet: View {
             TextField("Account Label (e.g. Work, Personal)", text: $label)
                 .textFieldStyle(.roundedBorder)
 
-            if selectedProvider.supportsWebFallback {
+            if selectedProvider.usesConfigDir {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Configuration Directory")
                         .font(.caption).bold()
@@ -604,7 +610,7 @@ private struct AddAccountSheet: View {
 
     private var isSubmitDisabled: Bool {
         if label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        if selectedProvider.supportsWebFallback {
+        if selectedProvider.usesConfigDir {
             return configDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         return false
@@ -612,7 +618,7 @@ private struct AddAccountSheet: View {
 
     private func createAccount() {
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dir = selectedProvider.supportsWebFallback ? configDir.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let dir = selectedProvider.usesConfigDir ? configDir.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         switch store.createAccount(provider: selectedProvider, label: trimmedLabel, configDir: dir) {
         case .success(let account):
             onCreated(account)
@@ -1041,7 +1047,7 @@ private struct ProviderHealthTab: View {
 
     private func sourceName(_ account: Account) -> String {
         switch account.activeRoute {
-        case .keychain: return "Web (CLI login)"
+        case .keychain: return account.provider.fallbackName
         case .injection: return account.provider == .codex ? "Codex session log" : "Statusline hook"
         case .none: return "No reading yet"
         }

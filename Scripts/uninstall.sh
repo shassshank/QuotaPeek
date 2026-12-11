@@ -13,6 +13,7 @@
 #      value still matches what the installer wrote.  If the user has since
 #      changed statusLine to something else, we leave the file alone (don't
 #      clobber user changes) but still remove the key if it equals ours.
+#      Also removes the "quotapeek" Stop hook from ~/.gemini/config/hooks.json.
 #   2. Remove ~/Library/Application Support/QuotaPeek entirely
 #   3. Remove QuotaPeek.app from /Applications or ~/Applications
 #   4. Clean up the temp re-exec script
@@ -130,6 +131,9 @@ PY
 
 reverse_statusline "$HOME/.claude/settings.json"
 reverse_statusline "$HOME/.gemini/antigravity-cli/settings.json"
+if [[ -f "$APP_SUPPORT/bin/antigravity-hooks.py" ]]; then
+    python3 "$APP_SUPPORT/bin/antigravity-hooks.py" remove || true
+fi
 
 echo "==> Removing application support directory"
 if [[ -d "$APP_SUPPORT" ]]; then

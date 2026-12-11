@@ -67,5 +67,7 @@ downloads the prebuilt release tarball instead. See the header comment in
 | `uninstall.sh` | Complete uninstaller (LaunchAgent + app files + statusLine hooks) |
 | `claude-statusline-hook.py` | StatusLine hook script for Claude Code |
 | `antigravity-statusline-hook.py` | StatusLine hook script for Antigravity |
+| `antigravity-stop-hook.py` | agy `Stop` hook: tells the app a turn ended so it re-reads `agy -p /quota` |
+| `antigravity-hooks.py` | Adds or removes that Stop hook in `~/.gemini/config/hooks.json` |
 | `quotapeek_hook.py` | Module both hooks share: sends readings to the app, reads `snapshot.json` |
 | `measure.sh` | Memory and hook-latency measurement of an installed build |
