@@ -3,6 +3,8 @@
 [![Release](https://img.shields.io/github/v/release/shassshank/QuotaPeek)](https://github.com/shassshank/QuotaPeek/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+![QuotaPeek on a Mac: the menu bar popover with Claude, Codex and Antigravity 5-hour and weekly quota bars, four native macOS widgets in different styles, and Claude Code's statusline showing Codex and Antigravity usage](docs/hero.gif)
+
 A lightweight macOS menu bar app showing live 5-hour and weekly usage limits
 (and reset times) for Claude Code, Codex, and Antigravity — reading each
 provider's own credentials locally, nothing ever leaves your Mac.
